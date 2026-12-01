@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    # Phase 12, optional. Empty means "no broker": the MQTT subscriber does not
+    # start and nothing is published. Example: mqtt://mosquitto:1883
+    mqtt_broker_url: str = ""
 
     @property
     def cors_origins_list(self) -> list[str]:

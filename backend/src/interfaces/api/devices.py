@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -35,8 +35,10 @@ def get_assignment_service(session: Session = Depends(get_db)) -> ZoneAssignment
     return ZoneAssignmentService(LocationRepository(session))
 
 
-def get_sampling_service(session: Session = Depends(get_db)) -> SamplingService:
-    return SamplingService(DeviceRepository(session))
+def get_sampling_service(request: Request, session: Session = Depends(get_db)) -> SamplingService:
+    # main.py puts the MQTT bridge on app.state only when a broker URL is set.
+    # Otherwise this is None and a sampling change only updates the columns.
+    return SamplingService(DeviceRepository(session), getattr(request.app.state, "mqtt", None))
 
 
 def get_state_service(

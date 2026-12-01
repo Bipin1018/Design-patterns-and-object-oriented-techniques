@@ -2,6 +2,7 @@ import { NavLink, Outlet } from 'react-router-dom'
 
 import { API_BASE_URL } from '../services/api'
 import HealthStatus from './HealthStatus'
+import LiveStatus from './LiveStatus'
 
 export default function AppLayout() {
   return (
@@ -20,7 +21,8 @@ export default function AppLayout() {
             <NavItem to="/dashboard">Dashboard</NavItem>
           </nav>
 
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-2">
+            <LiveStatus />
             <HealthStatus />
           </div>
         </div>

@@ -10,11 +10,16 @@ import {
   type AlertStatusFilter,
   type LocationConfigDto,
 } from '../../services/api'
-import { subscribeRealtime } from '../../services/realtime'
+import { subscribeRealtime, useConnectionState } from '../../services/realtime'
 
 type Status = 'loading' | 'ready' | 'error'
 
-/** Poll every 5 seconds. Phase 12 replaces this with the WebSocket. */
+/**
+ * Phase 12: the feed prefers the WebSocket.
+ * While it is connected, an alert.created message reloads the feed at once,
+ * and there is no polling. While it is down, the feed polls every 5 seconds
+ * as in Phase 11 (the fallback).
+ */
 const POLL_MS = 5000
 const LIMIT = 50
 
@@ -50,6 +55,8 @@ export default function EventFeed() {
   const [status, setStatus] = useState<Status>('loading')
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
+
+  const live = useConnectionState() === 'connected'
 
   // Locations, zones and device names, for the filters and labels.
   const loadLookups = useCallback(async (signal?: AbortSignal) => {
@@ -102,18 +109,22 @@ export default function EventFeed() {
     return () => controller.abort()
   }, [loadLookups])
 
-  // Load now, then every 5 seconds. Changing a filter restarts the timer.
+  // Load now. Poll every 5 seconds ONLY while the socket is not connected.
+  // Changing a filter, or the socket going up or down, runs this again.
   useEffect(() => {
     const controller = new AbortController()
     void load(controller.signal)
+    if (live) {
+      return () => controller.abort()
+    }
     const timer = window.setInterval(() => void load(controller.signal), POLL_MS)
     return () => {
       window.clearInterval(timer)
       controller.abort()
     }
-  }, [load])
+  }, [load, live])
 
-  // Does nothing until Phase 12. Then a new alert reloads the feed at once.
+  // A new alert reloads the feed at once, with the current filters.
   useEffect(
     () =>
       subscribeRealtime((event) => {
@@ -213,7 +224,8 @@ export default function EventFeed() {
         </button>
 
         <span className="ml-auto text-xs text-ink-soft">
-          {updatedAt ? `Updated ${updatedAt.toLocaleTimeString()} · every 5 s` : 'Polling every 5 s'}
+          {updatedAt ? `Updated ${updatedAt.toLocaleTimeString()} · ` : ''}
+          {live ? '● live' : 'polling every 5 s'}
         </span>
       </div>
 

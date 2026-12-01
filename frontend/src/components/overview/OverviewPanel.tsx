@@ -9,6 +9,7 @@ import {
   type OverviewReadingDto,
   type OverviewZoneDto,
 } from '../../services/api'
+import { subscribeRealtime } from '../../services/realtime'
 
 function errorText(caught: unknown, fallback: string): string {
   return caught instanceof Error ? caught.message : fallback
@@ -83,6 +84,45 @@ function ZoneCard({ zone }: { zone: OverviewZoneDto }) {
   )
 }
 
+/**
+ * A copy of the overview with one reading replaced. Only a device that is
+ * listed in that zone and already shows a reading is updated. Anything else
+ * is left alone until the next Refresh.
+ */
+function withReading(
+  overview: LocationOverviewDto,
+  pushed: Partial<OverviewReadingDto> & { zone_id?: string },
+): LocationOverviewDto {
+  const { device_id, value, unit, recorded_at, zone_id } = pushed
+  if (!device_id || typeof value !== 'number' || !unit || !recorded_at) return overview
+
+  return {
+    ...overview,
+    zones: overview.zones.map((zone) => {
+      if (zone.id !== zone_id) return zone
+      const old = zone.latest_readings.find((reading) => reading.device_id === device_id)
+      if (!old) return zone
+      const fresh: OverviewReadingDto = {
+        device_id,
+        value,
+        unit,
+        recorded_at,
+        // A pushed reading means tracking is on. The interval is not in the
+        // message, so keep the one we already had.
+        tracking_enabled: true,
+        sampling_interval_seconds: old.sampling_interval_seconds,
+      }
+      return {
+        ...zone,
+        latest_readings: [
+          ...zone.latest_readings.filter((reading) => reading.device_id !== device_id),
+          fresh,
+        ],
+      }
+    }),
+  }
+}
+
 export default function OverviewPanel({ configVersion = 0 }: { configVersion?: number }) {
   const [locations, setLocations] = useState<LocationSummaryDto[]>([])
   const [locationId, setLocationId] = useState('')
@@ -125,6 +165,26 @@ export default function OverviewPanel({ configVersion = 0 }: { configVersion?: n
     void load(locationId, controller.signal)
     return () => controller.abort()
   }, [locationId, load])
+
+  // Phase 12: the zone cards follow the WebSocket.
+  // reading.created with a zone_id: put the new value on that device's line.
+  // alert.created with a zone_id: reload, because the recommendation may change.
+  // A message without zone_id is for an unassigned device, so no zone card cares.
+  useEffect(
+    () =>
+      subscribeRealtime((event) => {
+        const payload = event.payload as Partial<OverviewReadingDto> & { zone_id?: string }
+        if (!payload?.zone_id) return
+
+        if (event.type === 'reading.created') {
+          setOverview((current) => (current ? withReading(current, payload) : current))
+        }
+        if (event.type === 'alert.created' && locationId) {
+          void load(locationId)
+        }
+      }),
+    [locationId, load],
+  )
 
   if (locations.length === 0 && !error) {
     return (

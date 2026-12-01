@@ -5,15 +5,20 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from scalar_fastapi import get_scalar_api_reference
 
+from src.application.readings.device_ingest import DeviceReadingIngest
 from src.application.readings.sampler import SimulationSampler
 from src.application.readings.service import ReadingIngest
+from src.infrastructure.adapters.sensors.selector import get_mqtt_adapter
 from src.infrastructure.db import SessionLocal
+from src.infrastructure.mqtt.subscriber import MqttBridge
 from src.infrastructure.persistence.device_repository import DeviceRepository
 from src.infrastructure.persistence.reading_repository import ReadingRepository
 from src.infrastructure.settings import get_settings
@@ -27,6 +32,7 @@ from src.interfaces.api.health import router as health_router
 from src.interfaces.api.locations import router as locations_router
 from src.interfaces.api.overview import router as overview_router
 from src.interfaces.api.sensors import router as sensors_router
+from src.interfaces.api.ws import router as ws_router
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +59,26 @@ def _tick() -> int:
         ingest = ReadingIngest(devices, readings, event_bus)
         sampler = SimulationSampler(devices, readings, ingest)
         return sampler.run_once(datetime.now(UTC))
+    finally:
+        session.close()
+
+
+def _ingest_mqtt_reading(device_id: UUID, payload: dict[str, Any]) -> None:
+    """Phase 12. One MQTT message: translate, then ingest, in its own session.
+
+    Called on paho's thread. Same bus as the routes and the sampler, so the
+    dashboard socket hears it. An unknown device or a bad body is logged and
+    dropped; nothing is inserted.
+    """
+    session = SessionLocal()
+    try:
+        devices = DeviceRepository(session)
+        ingest = ReadingIngest(devices, ReadingRepository(session), event_bus)
+        DeviceReadingIngest(devices, ingest, get_mqtt_adapter()).receive(
+            device_id, payload, source="mqtt"
+        )
+    except (LookupError, ValueError) as exc:
+        logger.warning("Dropped MQTT reading for %s: %s", device_id, exc)
     finally:
         session.close()
 
@@ -86,6 +112,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     task = asyncio.create_task(_sampler_loop())
     logger.info("Simulation sampler started, ticking every %ss", SAMPLER_TICK_SECONDS)
+
+    # Phase 12, optional: only with a broker URL. Without one, nothing starts
+    # and the demo runs exactly the same.
+    mqtt_bridge: MqttBridge | None = None
+    if settings.mqtt_broker_url:
+        mqtt_bridge = MqttBridge(settings.mqtt_broker_url, _ingest_mqtt_reading)
+        mqtt_bridge.start()
+    else:
+        logger.info("MQTT_BROKER_URL not set: MQTT subscriber not started")
+    app.state.mqtt = mqtt_bridge
+
     try:
         yield
     finally:
@@ -93,6 +130,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with contextlib.suppress(asyncio.CancelledError):
             await task
         logger.info("Simulation sampler stopped")
+        if mqtt_bridge is not None:
+            mqtt_bridge.stop()
 
 
 app = FastAPI(
@@ -122,6 +161,7 @@ app.include_router(overview_router)
 app.include_router(actuators_router)
 app.include_router(commands_router)
 app.include_router(alerts_router)
+app.include_router(ws_router)
 
 
 @app.get("/", tags=["system"], summary="API discovery")

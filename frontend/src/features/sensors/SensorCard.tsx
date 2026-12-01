@@ -7,14 +7,19 @@ import {
   type ReadingDto,
   type SensorDto,
 } from '../../services/api'
+import {
+  subscribeRealtime,
+  useConnectionState,
+  type RealtimeEvent,
+} from '../../services/realtime'
 
 /**
- * Temporary until Phase 12.
+ * Phase 12: the card is live.
  *
- * Every card asks the API for its latest row every few seconds, which is how
- * sampler readings appear without anyone pressing a button. Phase 12 replaces
- * this with one WebSocket that pushes reading.created to the whole dashboard,
- * so the polling goes away entirely.
+ * While the WebSocket is connected, a reading.created message for this sensor
+ * replaces the value on screen, and the card does NOT poll.
+ * While the socket is down, the card falls back to the Phase 5 poll: it asks
+ * GET /api/sensors/{id}/readings every 5 seconds until the socket is back.
  */
 const POLL_INTERVAL_MS = 5_000
 
@@ -38,9 +43,11 @@ export default function SensorCard({ sensor, onSamplingChange }: Props) {
   const [saving, setSaving] = useState(false)
 
   const protocol = readProtocol(sensor)
-  // An mqtt device publishes for itself, so asking it for a value is a 400.
-  // Hiding the button is kinder than letting someone find that out.
-  const canReadOnDemand = protocol !== 'mqtt'
+  // An mqtt or http device sends readings by itself, so asking it for a value
+  // is a 400. Hiding the button is kinder than letting someone find that out.
+  const canReadOnDemand = protocol !== 'mqtt' && protocol !== 'http'
+
+  const live = useConnectionState() === 'connected'
 
   const loadLatest = useCallback(
     async (signal?: AbortSignal) => {
@@ -58,17 +65,37 @@ export default function SensorCard({ sensor, onSamplingChange }: Props) {
     [sensor.id],
   )
 
+  // Load once. Then poll ONLY while the socket is not connected.
+  // When the socket comes back, this runs again: one load catches up on
+  // anything missed while it was down, and the timer is not started.
   useEffect(() => {
     const controller = new AbortController()
     void loadLatest(controller.signal)
 
-    const timer = window.setInterval(() => void loadLatest(controller.signal), POLL_INTERVAL_MS)
+    if (live) {
+      return () => controller.abort()
+    }
 
+    const timer = window.setInterval(() => void loadLatest(controller.signal), POLL_INTERVAL_MS)
     return () => {
       controller.abort()
       window.clearInterval(timer)
     }
-  }, [loadLatest])
+  }, [loadLatest, live])
+
+  // A reading.created message for this sensor replaces the value in place.
+  useEffect(
+    () =>
+      subscribeRealtime((event) => {
+        const pushed = readingFrom(event)
+        if (pushed && pushed.device_id === sensor.id) {
+          setLatest(pushed)
+          setLoading(false)
+          setError(null)
+        }
+      }),
+    [sensor.id],
+  )
 
   async function readNow() {
     setReading(true)
@@ -127,6 +154,7 @@ export default function SensorCard({ sensor, onSamplingChange }: Props) {
 
       <div className="flex flex-wrap items-center gap-3">
         <Latest loading={loading} reading={latest} />
+        <span className="text-xs text-ink-soft">{live ? '● live' : 'polling every 5 s'}</span>
 
         {canReadOnDemand ? (
           <button
@@ -139,7 +167,7 @@ export default function SensorCard({ sensor, onSamplingChange }: Props) {
           </button>
         ) : (
           <span className="text-xs text-ink-soft">
-            Reports over MQTT, so it cannot be read on demand.
+            Reports over {protocol.toUpperCase()}, so it cannot be read on demand.
           </span>
         )}
       </div>
@@ -213,6 +241,29 @@ function SourceBadge({ source }: { source: string }) {
         : 'bg-glass-100 text-ink-soft'
 
   return <span className={`rounded px-1.5 py-0.5 text-xs ${tone}`}>{source}</span>
+}
+
+/** The reading inside a reading.created message, or null for any other message. */
+function readingFrom(event: RealtimeEvent): ReadingDto | null {
+  if (event.type !== 'reading.created') return null
+  const p = event.payload as Partial<ReadingDto> | null
+  if (
+    !p ||
+    typeof p.device_id !== 'string' ||
+    typeof p.value !== 'number' ||
+    typeof p.unit !== 'string' ||
+    typeof p.source !== 'string' ||
+    typeof p.recorded_at !== 'string'
+  ) {
+    return null
+  }
+  return {
+    device_id: p.device_id,
+    value: p.value,
+    unit: p.unit,
+    source: p.source,
+    recorded_at: p.recorded_at,
+  }
 }
 
 /** The protocol lives in default_config, written by the creator or the family. */

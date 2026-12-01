@@ -15,6 +15,7 @@ locations, automation and actuators — rather than shown as isolated examples.
 - [Architecture](#architecture)
 - [Getting started](#getting-started)
 - [URLs](#urls)
+- [Live updates, device HTTP and MQTT](#live-updates-device-http-and-mqtt)
 - [Phases](#phases)
 - [Database](#database)
 - [API overview](#api-overview)
@@ -53,6 +54,12 @@ in-process event bus. Reactions such as alerts are subscribers on that bus, so
 the services that do the work never import them. The bus and its subscribers
 are wired in one place, `interfaces/api/event_bus.py`.
 
+Since Phase 12, the dashboard WebSocket is one more subscriber on that same
+bus. It forwards events to open browsers and never saves or decides anything.
+Devices never connect to it: they send readings over HTTP or, optionally, MQTT,
+and both paths go through the same translator and `ReadingIngest` as the
+simulator.
+
 ## Getting started
 
 ### Prerequisites
@@ -86,6 +93,11 @@ docker compose exec backend alembic current
 ```
 
 `alembic current` should end with `(head)`.
+
+The last migration also seeds a **Demo Greenhouse** with a **Demo Bench** zone
+and a **Live demo moisture sensor** (simulation, sampled every 5 seconds,
+tracking on). Open the dashboard and its value changes by itself. No hardware
+and no broker are needed.
 
 ### Sample data
 
@@ -121,6 +133,93 @@ deletes the database volume; run `alembic upgrade head` again afterwards.
 | API reference (Scalar) | http://localhost:8000/scalar |
 | Health check | http://localhost:8000/health |
 | OpenAPI schema | http://localhost:8000/openapi.json |
+| Dashboard WebSocket | ws://localhost:8000/api/ws |
+
+## Live updates, device HTTP and MQTT
+
+REST lives under `/api` (plus `/health`). Live updates and devices use three
+separate channels:
+
+| Channel | Who uses it | Needed for the demo? |
+|---|---|---|
+| `WS /api/ws` | The dashboard only | Yes |
+| `GET/POST /api/devices/{id}/...` | An HTTP device, e.g. an ESP32 | No |
+| MQTT `greenhouse/devices/{id}/...` | An MQTT device, with the broker profile | No |
+
+### Dashboard WebSocket
+
+`ws://localhost:8000/api/ws` (built from `VITE_API_BASE_URL` in
+`services/realtime.ts`). Every message is JSON with a `type` and a `payload`:
+
+| `type` | Payload |
+|---|---|
+| `reading.created` | `device_id`, `value`, `unit`, `source`, `recorded_at`, and `location_id`/`zone_id` when the device is placed |
+| `alert.created` | `id`, `severity`, `message`, `event_type`, `status`, `created_at`, `device_id`, and `location_id`/`zone_id` when known |
+| `actuator.state_changed` | `device_id`, `previous_state`, `state`, and `location_id`/`zone_id` when placed |
+
+Only tracked devices produce `reading.created`. The header badge shows
+**Live**, **Connecting…** or **Live down · retrying**. While the socket is
+connected, sensor cards and the Events feed do not poll. When it is down, they
+fall back to polling every 5 seconds, and the socket reconnects by itself
+(1 s, 2 s, 4 s… up to 10 s).
+
+### Device HTTP (no broker needed)
+
+An HTTP device has `protocol: http`. It reads its settings, then posts on its
+own clock. The backend never polls it and never pushes to it.
+
+```powershell
+$id = "<sensor id>"
+Invoke-RestMethod "http://localhost:8000/api/devices/$id/sampling"
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/devices/$id/readings" -ContentType "application/json" -Body '{"value":0.41,"unit":"vwc"}'
+```
+
+The GET returns `{ sampling_interval_seconds, tracking_enabled }`. The POST
+stores a reading with `source` `http`, and if tracking is on, the dashboard
+gets a `reading.created` frame. An unknown id answers 404 and is logged.
+To make a sensor an HTTP device:
+
+```powershell
+docker compose exec postgres psql -U greenhouse -d greenhouse -c "UPDATE devices SET default_config = jsonb_set(default_config, '{protocol}', to_jsonb('http'::text)) WHERE id = '$id';"
+```
+
+### MQTT (optional)
+
+Mosquitto is a Compose **profile**, so a normal `docker compose up` does not
+start it, and the backend only subscribes when `MQTT_BROKER_URL` is set.
+
+| Topic | Direction | Body |
+|---|---|---|
+| `greenhouse/devices/{device_id}/reading` | device → backend | `{"value": 0.37, "unit": "vwc"}` |
+| `greenhouse/devices/{device_id}/config` | backend → device, **retained** | `{"sampling_interval_seconds": 30, "tracking_enabled": true}` |
+
+The config message is published when the sampling of a `protocol: mqtt` device
+changes, and only while a broker is configured. A device that connects later
+still receives it, because it is retained. An `http` device uses
+`GET .../sampling` instead.
+
+Smoke test:
+
+1. Add `MQTT_BROKER_URL=mqtt://mosquitto:1883` to `.env`.
+2. Start the broker and the backend with it:
+   ```powershell
+   docker compose --profile mqtt up -d
+   ```
+3. Pick an edge moisture sensor (edge devices have `protocol: mqtt`) and
+   publish one reading as if the device sent it:
+   ```powershell
+   $mq = (Invoke-RestMethod "http://localhost:8000/api/devices?family=edge&role=sensor" | Where-Object device_type -eq "moisture_sensor" | Select-Object -First 1).id
+   docker compose exec backend python -m src.infrastructure.mqtt.send_test_reading $mq 0.37
+   ```
+   A `sensor_readings` row with `source` `mqtt` appears, and the card updates.
+4. Change its sampling, then read the retained config:
+   ```powershell
+   Invoke-RestMethod -Method Patch -Uri "http://localhost:8000/api/devices/$mq/sampling" -ContentType "application/json" -Body '{"sampling_interval_seconds":30,"tracking_enabled":true}'
+   docker compose exec mosquitto mosquitto_sub -t "greenhouse/devices/$mq/config" -v -C 1 -W 5
+   ```
+
+To go back to no broker: remove the line from `.env`, then run
+`docker compose --profile mqtt stop mosquitto` and `docker compose up -d`.
 
 ## Phases
 
@@ -137,6 +236,7 @@ deletes the database volume; run `alembic upgrade head` again afterwards.
 | 9 | Decorator | Actuator policies and execution log |
 | 10 | Command | Actuator commands with a history |
 | 11 | Observer | Event bus, alerts and the event feed |
+| 12 | — (Observer as a WebSocket subscriber) | Live dashboard, device HTTP, optional MQTT, schema hardening |
 
 Each pattern has a short write-up in [`docs/patterns/`](docs/patterns/), and the
 answers to each phase's questions are in [`Questions_Phases/`](Questions_Phases/).
@@ -379,6 +479,47 @@ fails, the bus logs it and still calls the others.
   `frontend/src/components/alerts/EventFeed.tsx`.
 - **Doc:** [`observer.md`](docs/patterns/observer.md)
 
+### Phase 12 — API, WebSocket and schema hardening
+
+**Problem:** the dashboard only learned about new readings and alerts by
+polling every few seconds, devices had no way to send readings in, and an
+empty database had nothing on screen that moved.
+
+**Solution:** no new domain logic. The dashboard socket is one more subscriber
+on the Phase 11 bus, and the device paths reuse the Phase 5 translator.
+
+```text
+sampler ───────────────────────────┐
+POST /api/sensors/{id}/read ───────┤
+POST /api/devices/{id}/readings ───┼──► ReadingIngest ──► sensor_readings
+MQTT .../reading (optional) ───────┘          │ tracking on
+                                              ▼
+           EventBus ──► DashboardSocketSubscriber ──► WS /api/ws ──► browser
+```
+
+- `ConnectionManager` keeps the open browser sockets. The bus calls handlers
+  on worker threads (the sampler, sync routes, MQTT), so each message is
+  handed to the event loop with `asyncio.run_coroutine_threadsafe`.
+- `DashboardSocketSubscriber` turns `ReadingCreated`, `AlertCreated` and
+  `ActuatorStateChanged` into `{type, payload}` messages. It is subscribed in
+  `event_bus.py`, next to the alert subscribers.
+- `DeviceReadingIngest` runs the translator, then `ReadingIngest`, for both
+  device HTTP (`source` `http`) and MQTT (`source` `mqtt`). Neither the route
+  nor the MQTT subscriber parses a reading or publishes an event.
+- `MqttBridge` starts only when `MQTT_BROKER_URL` is set, and also publishes the
+  retained config message.
+- The `schema_hardening` migration adds indexes and the demo seed. It adds no
+  tables.
+
+- **Adds:** `WS /api/ws`, `GET /api/devices/{id}/sampling`,
+  `POST /api/devices/{id}/readings`, the `mqtt` Compose profile, the header
+  connection badge, live sensor cards, a live Events feed and live zone cards.
+- **Key files:** `application/realtime/connection_manager.py`,
+  `application/realtime/ws_subscriber.py`, `application/readings/device_ingest.py`,
+  `infrastructure/mqtt/subscriber.py`, `interfaces/api/ws.py`,
+  `frontend/src/services/realtime.ts`, `frontend/src/components/LiveStatus.tsx`.
+- **More:** [Live updates, device HTTP and MQTT](#live-updates-device-http-and-mqtt)
+
 ## Database
 
 All schema changes are Alembic migrations in `backend/alembic/versions/`.
@@ -395,8 +536,25 @@ All schema changes are Alembic migrations in `backend/alembic/versions/`.
 | `command_log` | 10 | Every command sent: success, failed or rejected |
 | `alerts` | 11 | Alerts saved by the alert subscriber |
 
+Phase 12 adds no tables. Its `schema_hardening` revision (`e12f0a5b7c31`) adds
+the indexes the live dashboard relies on, and an idempotent demo seed:
+
+| Index | Why |
+|---|---|
+| `sensor_readings (device_id, recorded_at)` | "Latest reading for this device" (since Phase 5) |
+| `alerts (status, created_at)` | The feed: active alerts, newest first |
+| `alerts (location_id, created_at)` | The feed filtered by location. Replaces `ix_alerts_location_id` |
+| `devices (location_id)` | A `SET NULL` foreign key that PostgreSQL does not index by itself |
+| `command_log (created_at)` | Command history, newest first (since Phase 10) |
+
+The seed uses fixed ids and `ON CONFLICT DO NOTHING`, so it is safe to run
+again. `alembic upgrade head` on an empty database builds everything through
+this revision.
+
 Foreign keys from readings, states, execution rows and commands to `devices`
-use `ON DELETE CASCADE`. The `alerts` foreign keys to devices, locations and
+use `ON DELETE CASCADE`. Zones and automation rules cascade from their
+location. A device's `zone_id` and `location_id` use `ON DELETE SET NULL`, so
+deleting a zone leaves the device unplaced. The `alerts` foreign keys to devices, locations and
 zones are nullable and use `ON DELETE SET NULL`, so an alert stays after the
 thing it was about is deleted.
 
@@ -410,6 +568,7 @@ http://localhost:8000/scalar.
 | Health | `GET /health` |
 | Sensors | `GET`, `POST /api/sensors` · `POST /api/sensors/{id}/read` · `GET /api/sensors/{id}/readings` |
 | Devices | `GET /api/devices` · `POST /api/devices/provision` · `PATCH /api/devices/{id}/zone` · `PATCH /api/devices/{id}/sampling` |
+| Device HTTP | `GET /api/devices/{id}/sampling` · `POST /api/devices/{id}/readings` |
 | Actuator state | `GET /api/devices/{id}/state` · `POST /api/devices/{id}/transition` |
 | Locations | `GET /api/locations` · `POST /api/locations/config` · `GET /api/locations/{id}/config` · `DELETE /api/locations/{id}` |
 | Zones | `POST /api/locations/{id}/zones` · `PATCH`, `DELETE /api/locations/{id}/zones/{zone_id}` · `GET .../zones/{zone_id}/devices` |
@@ -418,6 +577,7 @@ http://localhost:8000/scalar.
 | Actuators | `GET /api/actuators/executions` |
 | Commands | `POST /api/commands` · `GET /api/commands` |
 | Alerts | `GET /api/alerts?status=&location_id=&zone_id=&since=&limit=` |
+| Realtime | `WS /api/ws` (dashboard only, described above, not in Scalar) |
 
 Error conventions: 400 for invalid input, 404 for a missing resource, 409 for
 a request that conflicts with the current state (an illegal transition or a
@@ -440,12 +600,13 @@ docker compose exec frontend npm run lint
 Unit tests for the domain (creators, factories, builder, adapters, strategies,
 state machine, decorators, commands, event bus) run without a database. The
 API tests need the stack running. They create their own devices and delete
-them afterwards, together with any alerts they caused.
+them afterwards, together with any alerts they caused. The MQTT tests use a
+fake publisher, so no broker is needed to run the suite.
 
 ## Project layout
 
 ```text
-├── docker-compose.yml          PostgreSQL, backend and frontend
+├── docker-compose.yml          PostgreSQL, backend, frontend, and Mosquitto (mqtt profile)
 ├── .env.example                Copy to .env; never commit .env
 ├── docs/patterns/              One write-up per pattern
 ├── Questions_Phases/           Answers to each phase's questions
@@ -462,16 +623,18 @@ them afterwards, together with any alerts they caused.
 │       │   ├── commands/       Command classes, registry, invoker
 │       │   └── events/         Domain events and the event bus
 │       ├── application/        Services, DTOs, mappers, facade, alert subscribers
+│       │   └── realtime/       Connection manager and the dashboard subscriber
 │       ├── infrastructure/
 │       │   ├── adapters/       Sensor adapters, actuator adapter and decorators
+│       │   ├── mqtt/           Optional MQTT bridge and a smoke-test publisher
 │       │   └── persistence/    ORM models and repositories
-│       ├── interfaces/api/     HTTP routers, and event_bus.py which wires the bus
-│       └── main.py             App, CORS, sampler, Scalar
+│       ├── interfaces/api/     HTTP routers, ws.py, and event_bus.py which wires the bus
+│       └── main.py             App, CORS, sampler, optional MQTT, Scalar
 └── frontend/src/
     ├── services/api.ts         The only place that calls the backend
-    ├── services/realtime.ts    Stub for live events (WebSocket in Phase 12)
+    ├── services/realtime.ts    The dashboard WebSocket: one socket, reconnects
     ├── components/             Devices, configuration, overview, actuators,
-    │                           commands, alerts
+    │                           commands, alerts, LiveStatus (header badge)
     ├── features/               Sensors and automation
     └── pages/                  Home and dashboard
 ```
@@ -498,6 +661,19 @@ review it, then upgrade.
 that the sensor is placed in a zone and has tracking on, because untracked
 readings are not published. Simulated moisture never goes below 0.20, so a
 zone with a low threshold of 0.20 never raises an alert from the simulator.
+
+**The header badge says "Live down".** The backend is not reachable on
+port 8000. Run `docker compose ps`. The badge turns green by itself within
+about 10 seconds of the backend coming back, and the cards poll until then.
+
+**The demo value never changes.** The sensor must be `protocol: simulation`
+with tracking on. Check that the backend log shows `Simulation sampler
+started`, and that `alembic current` is at head so the demo sensor exists.
+
+**MQTT readings do not arrive.** Check that `.env` has `MQTT_BROKER_URL`, that
+`docker compose --profile mqtt up -d` was used, and that the backend log shows
+`MQTT connected`. The device id in the topic must exist, or the message is
+logged and dropped.
 
 **`ModuleNotFoundError: No module named 'src'` outside Docker.** Run Uvicorn
 from `backend/`, or install the backend with `pip install -e ".[dev]"`.

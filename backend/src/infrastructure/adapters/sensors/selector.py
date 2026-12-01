@@ -11,6 +11,8 @@ The rule, in order:
 2. default_config.protocol is "simulation" -> the simulation adapter
 3. default_config.protocol is "mqtt"       -> no adapter; readings arrive, they
                                               are not requested
+4. default_config.protocol is "http"       -> the same (Phase 12): the device
+                                              POSTs its own readings
 
 The vendor stub gets its own boolean rather than a protocol value on purpose.
 "vendor" is not a protocol, it is a supplier, so a device could one day be both
@@ -31,6 +33,7 @@ from src.infrastructure.adapters.sensors.vendor_stub import VendorStubSensorAdap
 
 PROTOCOL_SIMULATION = "simulation"
 PROTOCOL_MQTT = "mqtt"
+PROTOCOL_HTTP = "http"
 VENDOR_STUB_FLAG = "vendor_stub"
 
 # Built once and shared. The adapters hold no per-device state, so one instance
@@ -69,12 +72,18 @@ def get_sensor_port(device: Device) -> SensorPort:
             f"read on demand. Its readings arrive from the device."
         )
 
+    if protocol == PROTOCOL_HTTP:
+        raise AdapterError(
+            f"Device {device.id} posts its readings over HTTP, so it cannot be "
+            f"read on demand. Its readings arrive from the device."
+        )
+
     raise AdapterError(
         f"No sensor adapter for protocol '{protocol}'. "
-        f"Known protocols: {PROTOCOL_MQTT}, {PROTOCOL_SIMULATION}."
+        f"Known protocols: {PROTOCOL_HTTP}, {PROTOCOL_MQTT}, {PROTOCOL_SIMULATION}."
     )
 
 
 def get_mqtt_adapter() -> MqttSensorAdapter:
-    """The MQTT translator. Phase 12's ingest route calls this."""
+    """The Phase 5 translator. Device HTTP and the MQTT subscriber both use it."""
     return _MQTT

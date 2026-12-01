@@ -28,3 +28,17 @@ class UpdateSamplingRequestDto(BaseModel):
     tracking_enabled: bool = Field(
         description="False stops the sampler for this device. A manual read still works.",
     )
+
+
+class SamplingConfigDto(BaseModel):
+    """GET /api/devices/{id}/sampling. What an HTTP device needs to know."""
+
+    sampling_interval_seconds: int
+    tracking_enabled: bool
+
+
+class DeviceReadingRequestDto(BaseModel):
+    """Body of POST /api/devices/{id}/readings, sent by the device itself."""
+
+    value: float = Field(description="The measured value, e.g. 0.41.")
+    unit: str = Field(description="The unit, e.g. vwc or lux.")

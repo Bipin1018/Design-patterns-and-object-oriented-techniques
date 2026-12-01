@@ -7,8 +7,8 @@ Phase 6 adds automation_rules: which strategy a location decides with.
 Phase 8 adds actuator_states: the lifecycle state of each actuator.
 Phase 9 adds actuator_execution_log: every attempt to apply a command.
 Phase 10 adds command_log: every command sent, with success, failed or rejected.
-Phase 10 adds command_log: every command sent, with success, failed or rejected.
 Phase 11 adds alerts: what the alert subscriber stored after a domain event.
+Phase 12 adds no tables: three indexes for the live dashboard.
 """
 
 import uuid
@@ -121,6 +121,9 @@ class DeviceRow(Base):
         Index("ix_devices_role", "role"),
         Index("ix_devices_family", "device_family"),
         Index("ix_devices_zone_id", "zone_id"),
+        # Phase 12: location_id is a foreign key, and PostgreSQL does not
+        # index a foreign key by itself.
+        Index("ix_devices_location_id", "location_id"),
     )
 
 
@@ -296,6 +299,8 @@ class CommandLogRow(Base):
         Index("ix_command_log_created_at", "created_at"),
         Index("ix_command_log_device_id", "device_id"),
     )
+
+
 class AlertRow(Base):
     """Phase 11. One alert, written only by AlertPersistenceSubscriber.
 
@@ -345,7 +350,10 @@ class AlertRow(Base):
         ),
         CheckConstraint("status IN ('active', 'resolved')", name="ck_alerts_status"),
         Index("ix_alerts_created_at", "created_at"),
-        Index("ix_alerts_location_id", "location_id"),
+        # Phase 12: "active alerts, newest first" and "this location's
+        # alerts, newest first". The second replaces ix_alerts_location_id.
+        Index("ix_alerts_status_created_at", "status", "created_at"),
+        Index("ix_alerts_location_created_at", "location_id", "created_at"),
         Index("ix_alerts_zone_id", "zone_id"),
         Index("ix_alerts_device_id", "device_id"),
     )
